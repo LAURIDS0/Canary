@@ -16,8 +16,11 @@
 //! * **Vand.** Når kanten på bæret kommer under vandet (man kører den langt nok ud), løber vandet ind og fylder
 //!   den. Vandet står i bæret, til den vippes.
 //!
-//! Selve tegningen af jord og vand i bæret er to flader (en kuppel og en plan flade) som følger bærets indre
-//! form, målt i modellen i 24 højder.
+//! * **Man ser sine egne arme** (`arms.rs`), og hænderne følger kroppens skridt (`player::Gait`): håndtagene svajer og
+//!   hopper med hvert skridt, så trillebøren drejer og vipper lidt med.
+//! * **Indholdet** (jord som dynge og enkelte korn, vand der står vandret og skvulper) lægges til rette og tegnes af
+//!   `heap.rs` ud fra bærets indre form, målt i modellen i 24 højder. Her regnes farten, accelerationen og rystelserne ud, som
+//!   får vandet til at skvulpe og jorden til at hænge efter.
 
 use std::ffi::c_void;
 
@@ -25,7 +28,9 @@ use crate::engine::base::gl::*;
 use crate::engine::base::math::{Mat4, Vec3};
 use crate::engine::sim::world_gpu::{Rut, SEA};
 
-use super::render::material_look;
+use super::arms;
+use super::heap::{Contents, Tray, RAYS};
+use super::player::Gait;
 use super::terrain::HeightField;
 
 const MODEL: &[u8] = include_bytes!("barrow.bin");
@@ -33,9 +38,10 @@ const MODEL: &[u8] = include_bytes!("barrow.bin");
 /// Bæret og stellet vejer så meget (kg). Vægtfylde i kg pr. liter for sten, jord, sand, grus og ler (løst fyldt).
 pub const EMPTY_MASS: f32 = 14.0;
 pub const DENSITY: [f32; 5] = [1.6, 1.4, 1.6, 1.7, 1.7];
-const RAYS: usize = 24;
 /// Hænderne er så langt foran kroppen (meter), og i så høj en højde over fødderne ved kørsel og ved vælt.
 const GRIP_REACH: f32 = 0.40;
+/// Håndtagene sidder så langt fra midten på hver side (meter, målt i modellen).
+const GRIP_HALF_SPACING: f32 = 0.266;
 const HAND_HEIGHT: f32 = 0.80;
 const DUMP_HEIGHT: f32 = 1.38;
 /// Så stor en del af vægten bærer hjulet, når man triller (resten bærer armene), og dækkets kontaktflade.
@@ -90,110 +96,6 @@ void main() {
     float spec = pow(max(dot(r, l), 0.0), mix(20.0, 90.0, v_gloss));
     vec3 c = v_col * (amb * 1.05 + vec3(1.0, 0.93, 0.80) * diff * 1.05);
     c += env * fres * v_gloss * 0.8 + vec3(1.0, 0.95, 0.85) * spec * v_gloss * 0.45;
-    c = mix(c, vec3(0.66, 0.77, 0.90), 1.0 - exp(-dist * 0.0028));
-    color = vec4(c, 1.0);
-}
-";
-
-/// Jord og vand i bæret: en flade i bærets egne koordinater (følger med, når bæret vippes).
-const SURF_VS: &str = "#version 330 core
-layout(location = 0) in vec3 pos;
-layout(location = 1) in vec3 nrm;
-uniform mat4 model;
-uniform mat4 view;
-uniform mat4 proj;
-out vec3 v_lp;
-out vec3 v_n;
-out vec3 v_w;
-void main() {
-    vec4 w = model * vec4(pos, 1.0);
-    v_w = w.xyz;
-    v_lp = pos;
-    v_n = mat3(model) * nrm;
-    gl_Position = proj * (view * w);
-}
-";
-
-const SURF_FS: &str = "#version 330 core
-in vec3 v_lp;
-in vec3 v_n;
-in vec3 v_w;
-uniform mat4 model;
-uniform vec3 eye;
-uniform vec3 sun;
-uniform float time;
-uniform int kind;                 // 0: jord, 1: vand
-uniform vec3 col_a;
-uniform vec3 col_b;
-uniform vec3 col_dark;
-uniform float dark_fraction;
-uniform float agitation;          // 0..1: hvor meget vandet bølger
-uniform float muddy;              // 0..1: hvor meget jord der er i vandet
-out vec4 color;
-
-vec2 hash2(vec2 p) {
-    p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
-    return fract(sin(p) * 43758.5453);
-}
-// cellestøj: (afstand til nærmeste punkt, cellens nummer)
-vec2 worley(vec2 p) {
-    vec2 i = floor(p), f = fract(p);
-    float best = 8.0, id = 0.0;
-    for (int y = -1; y <= 1; y++)
-    for (int x = -1; x <= 1; x++) {
-        vec2 g = vec2(float(x), float(y));
-        vec2 o = hash2(i + g);
-        vec2 d = g + o - f;
-        float dd = dot(d, d);
-        if (dd < best) { best = dd; id = o.x * 7.31 + o.y * 3.17; }
-    }
-    return vec2(sqrt(best), fract(id));
-}
-// jordens overflade i tre kornstørrelser: højde og et nummer pr. korn
-float soil_h(vec2 p, out float id) {
-    vec2 a = worley(p * 260.0), b = worley(p * 120.0 + 7.0), c = worley(p * 48.0 + 19.0);
-    id = fract(a.y + b.y * 0.37);
-    return 0.50 * (1.0 - a.x) + 0.32 * (1.0 - b.x) + 0.18 * (1.0 - c.x);
-}
-
-void main() {
-    vec3 to_eye = eye - v_w;
-    float dist = length(to_eye);
-    vec3 v = to_eye / dist;
-    vec3 l = normalize(sun);
-    vec3 c;
-    mat3 rot = mat3(model);
-    if (kind == 0) {
-        float id;
-        vec2 p = v_lp.xz;
-        float h = soil_h(p, id);
-        float e = 0.0015;
-        float id2;
-        float hx = soil_h(p + vec2(e, 0.0), id2);
-        float hz = soil_h(p + vec2(0.0, e), id2);
-        vec3 mound = transpose(rot) * normalize(v_n);                    // kuplens normal i bærets koordinater
-        vec3 nl = normalize(mound + vec3(-(hx - h) / e * 0.0045, 0.0, -(hz - h) / e * 0.0045));
-        vec3 n = normalize(rot * nl);
-        vec3 base = mix(col_a, col_b, id);
-        base = mix(base, col_dark, step(1.0 - dark_fraction, fract(id * 7.31 + 0.17)) * 0.8);
-        float ao = 0.35 + 0.8 * h;
-        float diff = max(dot(n, l), 0.0);
-        vec3 amb = mix(vec3(0.20, 0.19, 0.17), vec3(0.34, 0.44, 0.62), n.y * 0.5 + 0.5);
-        c = base * ao * (amb * 1.1 + vec3(1.0, 0.93, 0.80) * diff * 1.0);
-    } else {
-        // vand: små bølger, himlens spejling og lidt farve af bæret og af jorden i det
-        float w1 = sin(v_lp.x * 38.0 + time * 3.1) * cos(v_lp.z * 31.0 - time * 2.3);
-        float w2 = sin(v_lp.x * 71.0 - time * 4.7 + v_lp.z * 23.0);
-        float amp = 0.05 + 0.5 * agitation;
-        vec3 nl = normalize(vec3(w1 * amp * 0.5, 1.0, w2 * amp * 0.5));
-        vec3 n = normalize(rot * nl);
-        vec3 r = reflect(-v, n);
-        float fres = 0.03 + 0.97 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
-        vec3 sky = mix(vec3(0.62, 0.74, 0.90), vec3(0.20, 0.42, 0.80), clamp(r.y, 0.0, 1.0));
-        vec3 body = mix(vec3(0.07, 0.17, 0.17), vec3(0.20, 0.13, 0.08), muddy);
-        c = mix(body, sky, clamp(fres + 0.12, 0.0, 1.0));
-        c += vec3(1.0, 0.95, 0.85) * pow(max(dot(r, l), 0.0), 220.0) * 3.0;
-    }
     c = mix(c, vec3(0.66, 0.77, 0.90), 1.0 - exp(-dist * 0.0028));
     color = vec4(c, 1.0);
 }
@@ -288,12 +190,15 @@ pub struct Out {
 pub struct Barrow {
     gl: Gl,
     prog: u32,
-    surf_prog: u32,
     parts: [Part; 2],
-    surf_vao: u32,
-    surf_buffers: [u32; 2],
-    surf_indices: i32,
     m: Meta,
+    contents: Contents,
+    /// Armene og handskerne: et net, der bygges nyt hvert billede (se `arms.rs`), og hvor kroppen står og vender.
+    arms_vao: u32,
+    arms_vbo: u32,
+    body: Vec3,
+    body_yaw: f32,
+    gait: Gait,
     pose: Pose,
     from_pose: Pose,
     mode: Mode,
@@ -309,6 +214,15 @@ pub struct Barrow {
     heading: f32,
     stamped_mass: f32,
     agitation: f32,
+    /// Farten og accelerationen (glattet) langs bæret, hvor meget det ryster, vandets svulp (hældning og hastighed) og hvor langt jorden hænger bagud.
+    speed_f: f32,
+    accel_f: f32,
+    yaw_rate: f32,
+    vibe: f32,
+    slosh: (f32, f32),
+    slosh_v: (f32, f32),
+    lag: f32,
+    prev_heading: f32,
     /// Vanddråber (i verden) i dette billede: seks tal pr. dråbe, som kornene i `render.rs`.
     pub stream: Vec<f32>,
     frame: u32,
@@ -389,42 +303,34 @@ impl Barrow {
             m.radii.push(r);
         }
 
-        // fladerne til jord og vand: en kuppel af ringe (24 stråler, 6 ringe) med fast opbygning
-        let rings = 6usize;
-        let mut idx: Vec<u32> = Vec::new();
-        for j in 0..RAYS {
-            let (a, b) = (j, (j + 1) % RAYS);
-            idx.extend_from_slice(&[0, (1 + a) as u32, (1 + b) as u32]);
-            for r in 0..rings - 1 {
-                let (i0, i1) = (1 + r * RAYS, 1 + (r + 1) * RAYS);
-                idx.extend_from_slice(&[(i0 + a) as u32, (i1 + a) as u32, (i1 + b) as u32, (i0 + a) as u32, (i1 + b) as u32, (i0 + b) as u32]);
+        let (mut arms_vao, mut arms_vbo) = (0u32, 0u32);
+        unsafe {
+            (gl.glGenVertexArrays)(1, &mut arms_vao);
+            (gl.glGenBuffers)(1, &mut arms_vbo);
+            (gl.glBindVertexArray)(arms_vao);
+            (gl.glBindBuffer)(ARRAY_BUFFER, arms_vbo);
+            (gl.glBufferData)(ARRAY_BUFFER, (20 * 24000) as isize, std::ptr::null(), DYNAMIC_DRAW);
+            (gl.glVertexAttribPointer)(0, 3, FLOAT, 0, 20, std::ptr::null());
+            (gl.glVertexAttribPointer)(1, 4, BYTE, 1, 20, 12 as *const c_void);
+            (gl.glVertexAttribPointer)(2, 4, UNSIGNED_BYTE, 1, 20, 16 as *const c_void);
+            for loc in 0..3 {
+                (gl.glEnableVertexAttribArray)(loc);
             }
         }
-        let mut surf_buffers = [0u32; 2];
-        let mut surf_vao = 0;
-        unsafe {
-            (gl.glGenVertexArrays)(1, &mut surf_vao);
-            (gl.glGenBuffers)(2, surf_buffers.as_mut_ptr());
-            (gl.glBindVertexArray)(surf_vao);
-            (gl.glBindBuffer)(ARRAY_BUFFER, surf_buffers[0]);
-            (gl.glBufferData)(ARRAY_BUFFER, ((1 + rings * RAYS) * 24) as isize, std::ptr::null(), DYNAMIC_DRAW);
-            (gl.glVertexAttribPointer)(0, 3, FLOAT, 0, 24, std::ptr::null());
-            (gl.glVertexAttribPointer)(1, 3, FLOAT, 0, 24, 12 as *const c_void);
-            (gl.glEnableVertexAttribArray)(0);
-            (gl.glEnableVertexAttribArray)(1);
-            (gl.glBindBuffer)(ELEMENT_ARRAY_BUFFER, surf_buffers[1]);
-            (gl.glBufferData)(ELEMENT_ARRAY_BUFFER, (idx.len() * 4) as isize, idx.as_ptr() as *const c_void, STATIC_DRAW);
-        }
+        let tray = Tray { levels: m.levels.clone(), radii: m.radii.clone(), centre: m.centre, rim_y: m.rim_y };
+        let contents = Contents::new(gl, &tray)?;
 
         let mut b = Barrow {
             gl,
             prog: compile_program(&gl, VS, FS)?,
-            surf_prog: compile_program(&gl, SURF_VS, SURF_FS)?,
             parts: [parts.remove(0), parts.remove(0)],
-            surf_vao,
-            surf_buffers,
-            surf_indices: idx.len() as i32,
             m,
+            contents,
+            arms_vao,
+            arms_vbo,
+            body: Vec3::ZERO,
+            body_yaw: yaw,
+            gait: Gait::default(),
             pose: Pose { origin: Vec3::new(x, 0.0, z), fwd: heading(yaw), up: Vec3::new(0.0, 1.0, 0.0) },
             from_pose: Pose { origin: Vec3::ZERO, fwd: Vec3::new(1.0, 0.0, 0.0), up: Vec3::new(0.0, 1.0, 0.0) },
             mode: Mode::Parked,
@@ -438,6 +344,14 @@ impl Barrow {
             heading: yaw,
             stamped_mass: -100.0,
             agitation: 0.0,
+            speed_f: 0.0,
+            accel_f: 0.0,
+            yaw_rate: 0.0,
+            vibe: 0.0,
+            slosh: (0.0, 0.0),
+            slosh_v: (0.0, 0.0),
+            lag: 0.0,
+            prev_heading: yaw,
             stream: Vec::new(),
             frame: 0,
         };
@@ -534,10 +448,11 @@ impl Barrow {
 
     // ------------------------------------------------------------------------------------- placering --
     /// Trillebøren når man holder i den: håndtagene i hænderne, hjulet på jorden, og bæret hælder derefter.
-    fn solve_held(&self, player: Vec3, yaw: f32, dump: f32, ground: &HeightField) -> (Pose, Vec3) {
+    fn solve_held(&self, player: Vec3, yaw: f32, dump: f32, ground: &HeightField, gait: Gait) -> (Pose, Vec3) {
         let m = &self.m;
-        let h = heading(yaw);
-        let hand = HAND_HEIGHT + (DUMP_HEIGHT - HAND_HEIGHT) * dump;
+        // hænderne svajer til siden og op og ned med skridtene: håndtagene følger, så trillebøren drejer lidt om hjulet og vipper
+        let h = heading(yaw + gait.hands.0 / 1.25);
+        let hand = HAND_HEIGHT + (DUMP_HEIGHT - HAND_HEIGHT) * dump + gait.hands.1;
         let g = Vec3::new(player.x + h.x * GRIP_REACH, player.y + hand, player.z + h.z * GRIP_REACH);
         let (dx, dy) = (m.grip.x - m.axle.x, m.grip.y - m.axle.y);
         let d = (dx * dx + dy * dy).sqrt();
@@ -555,7 +470,7 @@ impl Barrow {
         let fwd = Vec3::new(ct * h.x, st, ct * h.z);
         let mut up = Vec3::new(-st * h.x, ct, -st * h.z);
         // hældning til siden (når man drejer med last)
-        let (sr, cr) = self.roll.sin_cos();
+        let (sr, cr) = (self.roll + gait.roll * 2.5).sin_cos();
         up = up * cr + fwd.cross(up) * sr;
         let lat = fwd.cross(up);
         let origin = axle - (fwd * m.axle.x + up * m.axle.y + lat * m.axle.z);
@@ -565,7 +480,7 @@ impl Barrow {
     /// Hvor trillebøren står, når man går med den (til at tjekke, om hjulet kan komme derhen).
     /// Returnerer jordens højde under hjulet og cirklerne (x, z, radius) som den fylder.
     pub fn probe(&self, player: Vec3, yaw: f32, ground: &HeightField) -> (f32, [(f32, f32, f32); 2]) {
-        let (pose, axle) = self.solve_held(player, yaw, 0.0, ground);
+        let (pose, axle) = self.solve_held(player, yaw, 0.0, ground, Gait::default());
         let tray = pose.point(Vec3::new(0.0, 0.4, 0.0));
         (axle.y - self.m.wheel_r, [(axle.x, axle.z, 0.22), (tray.x, tray.z, 0.40)])
     }
@@ -620,8 +535,12 @@ impl Barrow {
     // ------------------------------------------------------------------------------------------ billede --
     /// Flytter trillebøren `dt` sekunder. `player` er spillerens fødder og `yaw` den retning kroppen vender
     /// (når man holder i den); `want_dump` er højre museknap; `turn` er hvor meget man drejer (-1..1).
-    pub fn step(&mut self, dt: f32, player: Vec3, yaw: f32, ground: &HeightField, want_dump: bool, turn: f32) -> Out {
+    pub fn step(&mut self, dt: f32, player: Vec3, yaw: f32, ground: &HeightField, want_dump: bool, turn: f32, gait: Gait) -> Out {
         let mut out = Out::default();
+        let mut fwd_speed = 0.0f32;
+        self.body = player;
+        self.body_yaw = yaw;
+        self.gait = gait;
         self.frame = self.frame.wrapping_add(1);
         self.stream.clear();
         let mass = self.mass();
@@ -644,7 +563,7 @@ impl Barrow {
             Mode::Grabbing(t) => {
                 let t2 = t + dt / 0.6;
                 self.heading = yaw;
-                let (held, axle) = self.solve_held(player, yaw, 0.0, ground);
+                let (held, axle) = self.solve_held(player, yaw, 0.0, ground, Gait::default());
                 self.pose = Pose::lerp(&self.from_pose, &held, smooth01(t2));
                 self.prev_axle = Some((axle.x, axle.z));
                 self.axle_ground = axle.y - self.m.wheel_r;
@@ -652,7 +571,7 @@ impl Barrow {
             }
             Mode::Held => {
                 self.heading = yaw;
-                let (held, axle) = self.solve_held(player, yaw, self.dump, ground);
+                let (held, axle) = self.solve_held(player, yaw, self.dump, ground, gait);
                 self.pose = held;
                 self.axle_ground = axle.y - self.m.wheel_r;
                 if let Some(prev) = self.prev_axle {
@@ -660,6 +579,7 @@ impl Barrow {
                     let dist = (dx * dx + dz * dz).sqrt();
                     let h = heading(yaw);
                     self.wheel_angle -= (dx * h.x + dz * h.z) / self.m.wheel_r;
+                    fwd_speed = (dx * h.x + dz * h.z) / dt.max(1e-4);
                     if dist > 0.004 {
                         // spor: stempler langs det stykke hjulet har rullet, tæt nok til at ingen huller bliver
                         let n = ((dist / 0.015).ceil() as usize).clamp(1, 6);
@@ -694,6 +614,29 @@ impl Barrow {
                 self.dump = 0.0;
             }
         }
+
+        // bevægelsen: fart og acceleration (glattet), hvor meget det ryster, og hvordan vandet svulper og jorden hænger efter
+        let k = |rate: f32| 1.0 - (-rate * dt).exp();
+        let a_raw = (fwd_speed - self.speed_f) / dt.max(1e-4);
+        self.speed_f += (fwd_speed - self.speed_f) * k(14.0);
+        self.accel_f += (a_raw.clamp(-10.0, 10.0) - self.accel_f) * k(10.0);
+        let dyaw = ((self.heading - self.prev_heading + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI) / dt.max(1e-4);
+        self.prev_heading = self.heading;
+        self.yaw_rate += (dyaw.clamp(-3.0, 3.0) - self.yaw_rate) * k(10.0);
+        self.vibe += ((self.speed_f.abs() / 2.0).min(1.0) - self.vibe) * k(8.0);
+        // vandspejlets hældning er en fjeder: sat i gang eller bremset hælder det mod/væk fra bevægelsen, drejet svulper det mod ydersiden
+        let target = ((-self.accel_f / 9.81).clamp(-0.4, 0.4), (-self.yaw_rate * self.speed_f / 9.81).clamp(-0.4, 0.4));
+        let dts = dt.min(0.03);
+        self.slosh_v.0 += (-45.0 * (self.slosh.0 - target.0) - 2.4 * self.slosh_v.0) * dts;
+        self.slosh_v.1 += (-45.0 * (self.slosh.1 - target.1) - 2.4 * self.slosh_v.1) * dts;
+        self.slosh = (self.slosh.0 + self.slosh_v.0 * dts, self.slosh.1 + self.slosh_v.1 * dts);
+        self.lag = (-self.accel_f * 0.004).clamp(-0.015, 0.015);
+        // indholdet lægges til rette efter hvordan bæret vender
+        let up = Vec3::new(self.pose.fwd.y, self.pose.up.y, self.pose.lat().y);
+        let capacity = self.capacity() as f32 * 1e-9;
+        let soil = self.soil_total() as f32 * 1e-9;
+        let water_free = (self.water - 0.3 * self.soil_total()).max(0.0) as f32 * 1e-9; // jorden suger de første 30 %
+        self.contents.update(soil, water_free, capacity, up, self.slosh, self.lag);
 
         // vand løber ind, når den laveste kant er under vandet
         let rim = self.m.rim_y;
@@ -797,10 +740,16 @@ impl Barrow {
         }
     }
 
-    /// Hvor jorden ligger oppe i bæret (verden), til at lade den falde ned dér fra skovlen.
+    /// Hvor jorden ligger oppe i bæret (verden), til at lade den falde ned dér fra skovlen: toppen af dyngen.
     pub fn heap_top(&self) -> Vec3 {
-        let (y, _) = self.surface(self.soil_total() as f32 * 1e-9);
-        self.pose.point(Vec3::new(self.m.centre.0, y + 0.02, self.m.centre.1))
+        let a = self.contents.apex();
+        self.pose.point(Vec3::new(a.x, a.y + 0.02, a.z))
+    }
+
+    /// De enkelte korn oven på jorden i bæret (seks tal pr. korn, i verdenens koordinater), lagt til `out`.
+    pub fn heap_sprites(&self, time: f32, out: &mut Vec<f32>) {
+        let pose = self.pose;
+        self.contents.sprites(&|p| pose.point(p), &self.soil, time, self.vibe, self.lag, out);
     }
 
     /// Fyldning i bæret: højden og tværsnittet ved et rumfang (m3).
@@ -820,25 +769,6 @@ impl Barrow {
             r[j] = m.radii[k][j] * (1.0 - t) + m.radii[k + 1][j] * t;
         }
         (m.levels[k] * (1.0 - t) + m.levels[k + 1] * t, r)
-    }
-
-    /// Flade i bærets koordinater: 6 ringe af 24 punkter og en midte. `mound` er hvor meget midten hæves.
-    fn fan(&self, y: f32, radii: &[f32; RAYS], mound: f32, out: &mut Vec<f32>) {
-        out.clear();
-        let c = self.m.centre;
-        let rings = 6;
-        let mut push = |p: [f32; 3], n: Vec3| out.extend_from_slice(&[p[0], p[1], p[2], n.x, n.y, n.z]);
-        push([c.0, y + mound, c.1], Vec3::new(0.0, 1.0, 0.0));
-        for r in 1..=rings {
-            let rho = r as f32 / rings as f32 * 0.985;
-            for j in 0..RAYS {
-                let th = std::f32::consts::TAU * j as f32 / RAYS as f32;
-                let (s, co) = th.sin_cos();
-                let len = radii[j].max(1e-3) * rho;
-                let slope = 2.0 * mound * rho / radii[j].max(0.02);
-                push([c.0 + co * len, y + mound * (1.0 - rho * rho), c.1 + s * len], Vec3::new(co * slope, 1.0, s * slope).normalized());
-            }
-        }
     }
 
     /// Tegner trillebøren med hjulet drejet og jord og vand i bæret.
@@ -867,65 +797,40 @@ impl Barrow {
             }
         }
 
+        // armene og handskerne, når man holder i den
+        if self.is_cart() {
+            let pose = self.pose;
+            let g = self.m.grip;
+            let grips = [pose.point(Vec3::new(g.x, g.y, g.z - GRIP_HALF_SPACING)), pose.point(Vec3::new(g.x, g.y, g.z + GRIP_HALF_SPACING))];
+            let right = Vec3::new(self.body_yaw.cos(), 0.0, self.body_yaw.sin());
+            let mesh = arms::build(grips, pose.fwd, pose.up, pose.lat(), self.body, right, (self.gait.head.0 * 0.6, self.gait.head.1 * 0.6));
+            let n = mesh.vertices().min(24000);
+            let identity = Mat4([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+            unsafe {
+                (gl.glBindBuffer)(ARRAY_BUFFER, self.arms_vbo);
+                (gl.glBufferSubData)(ARRAY_BUFFER, 0, (n * 20) as isize, mesh.data.as_ptr() as *const c_void);
+                (gl.glUniformMatrix4fv)(u(p, "model"), 1, 0, identity.0.as_ptr());
+                (gl.glBindVertexArray)(self.arms_vao);
+                (gl.glDrawArrays)(TRIANGLES, 0, n);
+            }
+        }
+
         // jord og vand i bæret
-        let soil_m3 = self.soil_total() as f32 * 1e-9;
-        let water_free = (self.water - 0.3 * self.soil_total()).max(0.0) as f32 * 1e-9; // jorden suger de første 30 %
-        if soil_m3 <= 1e-6 && water_free <= 1e-6 {
-            return;
-        }
-        let q = self.surf_prog;
-        let mut verts = Vec::new();
-        unsafe {
-            (gl.glUseProgram)(q);
-            (gl.glUniformMatrix4fv)(u(q, "model"), 1, 0, model.0.as_ptr());
-            (gl.glUniformMatrix4fv)(u(q, "view"), 1, 0, view.0.as_ptr());
-            (gl.glUniformMatrix4fv)(u(q, "proj"), 1, 0, proj.0.as_ptr());
-            (gl.glUniform3f)(u(q, "eye"), eye.x, eye.y, eye.z);
-            (gl.glUniform3f)(u(q, "sun"), sun.x, sun.y, sun.z);
-            (gl.glUniform1f)(u(q, "time"), time);
-            (gl.glBindVertexArray)(self.surf_vao);
-            (gl.glBindBuffer)(ARRAY_BUFFER, self.surf_buffers[0]);
-        }
-        if soil_m3 > 1e-6 {
-            let (y, radii) = self.surface(soil_m3);
-            let depth = y - self.m.levels[0];
-            self.fan(y, &radii, (0.035f32).min(depth * 2.5), &mut verts);
-            let m = (0..5).max_by(|&a, &b| self.soil[a].total_cmp(&self.soil[b])).unwrap_or(1);
-            let (ca, cb, cd, df) = material_look(m);
-            unsafe {
-                (gl.glUniform1i)(u(q, "kind"), 0);
-                (gl.glUniform3f)(u(q, "col_a"), ca[0], ca[1], ca[2]);
-                (gl.glUniform3f)(u(q, "col_b"), cb[0], cb[1], cb[2]);
-                (gl.glUniform3f)(u(q, "col_dark"), cd[0], cd[1], cd[2]);
-                (gl.glUniform1f)(u(q, "dark_fraction"), df);
-                (gl.glBufferSubData)(ARRAY_BUFFER, 0, (verts.len() * 4) as isize, verts.as_ptr() as *const c_void);
-                (gl.glDrawElementsInstanced)(TRIANGLES, self.surf_indices, UNSIGNED_INT, std::ptr::null(), 1);
-            }
-        }
-        if water_free > 1e-6 {
-            let (y, radii) = self.surface(soil_m3 + water_free);
-            self.fan(y, &radii, 0.0, &mut verts);
-            let muddy = (self.soil_total() / (self.soil_total() + self.water + 1.0)) as f32;
-            unsafe {
-                (gl.glUniform1i)(u(q, "kind"), 1);
-                (gl.glUniform1f)(u(q, "agitation"), self.agitation);
-                (gl.glUniform1f)(u(q, "muddy"), muddy.sqrt());
-                (gl.glBufferSubData)(ARRAY_BUFFER, 0, (verts.len() * 4) as isize, verts.as_ptr() as *const c_void);
-                (gl.glDrawElementsInstanced)(TRIANGLES, self.surf_indices, UNSIGNED_INT, std::ptr::null(), 1);
-            }
-        }
+        let muddy = (self.soil_total() / (self.soil_total() + self.water + 1.0)) as f32;
+        let wet = (self.water / (self.soil_total() + 1.0)).min(1.0) as f32 * 0.8 + if self.water > 0.0 { 0.2 } else { 0.0 };
+        self.contents.draw(&model, view, proj, eye, sun, time, &self.soil, wet.min(1.0), self.agitation, muddy.sqrt());
     }
 
     pub fn delete(&self) {
         unsafe {
             (self.gl.glDeleteProgram)(self.prog);
-            (self.gl.glDeleteProgram)(self.surf_prog);
             for part in &self.parts {
                 (self.gl.glDeleteVertexArrays)(1, &part.vao);
                 (self.gl.glDeleteBuffers)(2, part.buffers.as_ptr());
             }
-            (self.gl.glDeleteVertexArrays)(1, &self.surf_vao);
-            (self.gl.glDeleteBuffers)(2, self.surf_buffers.as_ptr());
+            self.contents.delete();
+            (self.gl.glDeleteVertexArrays)(1, &self.arms_vao);
+            (self.gl.glDeleteBuffers)(1, &self.arms_vbo);
         }
     }
 }

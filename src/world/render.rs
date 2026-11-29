@@ -20,11 +20,17 @@ use crate::engine::base::math::{Mat4, Vec3};
 use crate::engine::sim::world_gpu::{FINE_CELL, FINE_COUNT, FX, FZ, RADIUS_MAX, RADIUS_MIN, SEA, TERRAIN_SIZE};
 
 use super::barrow::Barrow;
+use super::grass::Grass;
 use super::shovel::{Shovel, LOAD_SPRITES};
 use super::trees::Trees;
 
 /// Retningen lyset kommer fra (i verden): solen står lavt nok til, at hulninger og dynger kaster skygger.
 const LIGHT: Vec3 = Vec3::new(0.6, 0.5, 0.5);
+
+/// Retningen mod solen (den står fast).
+pub fn sun() -> Vec3 {
+    LIGHT.normalized()
+}
 
 /// Skovlen (og dens last) set fra kameraet: matrix fra modellen til kameraet, og lastens små korn.
 pub struct Held<'a> {
@@ -152,6 +158,7 @@ uniform vec3 col_b[6];
 uniform vec3 col_dark[6];
 uniform float dark_fraction[6];
 uniform float grain_size[6];
+uniform sampler2D tree_shade;             // skyggerne fra trækronerne (0 = ingen, 1 = fuld skygge)
 const int FX = @FX@;
 const int FZ = @FZ@;
 const int NF = @NF@;
@@ -191,18 +198,20 @@ float vnoise(vec3 p) {
     return mix(mix(mix(hash3(i), hash3(i + vec3(1, 0, 0)), f.x), mix(hash3(i + vec3(0, 1, 0)), hash3(i + vec3(1, 1, 0)), f.x), f.y),
                mix(mix(hash3(i + vec3(0, 0, 1)), hash3(i + vec3(1, 0, 1)), f.x), mix(hash3(i + vec3(0, 1, 1)), hash3(i + vec3(1, 1, 1)), f.x), f.y), f.z);
 }
-// kornenes mønster: ujævnt placerede punkter; (afstand til nærmeste, to tilfældige tal for det korn)
-vec3 grains(vec2 p) {
+// kornenes mønster: ujævnt placerede punkter; (afstand til nærmeste, to tilfældige tal for det korn). `to_centre` er
+// vejen hen til kornets midte (i kornets størrelse), som giver kornets hældning: hvert korn lyses som en lille kuppel.
+vec3 grains(vec2 p, out vec2 to_centre) {
     vec2 ip = floor(p), fp = fract(p);
     float best = 9.0;
     vec2 id = vec2(0.0);
+    to_centre = vec2(0.0);
     for (int y = -1; y <= 1; y++)
         for (int x = -1; x <= 1; x++) {
             vec2 g = vec2(float(x), float(y));
             vec2 o = vec2(hash3(vec3(ip + g, 3.1)), hash3(vec3(ip + g, 7.7)));
             vec2 r = g + o - fp;
             float d = dot(r, r);
-            if (d < best) { best = d; id = ip + g; }
+            if (d < best) { best = d; id = ip + g; to_centre = r; }
         }
     return vec3(sqrt(best), hash3(vec3(id, 11.0)), hash3(vec3(id, 23.0)));
 }
@@ -211,7 +220,7 @@ vec3 grains(vec2 p) {
 // materialer bliver ujævn som spredte korn i stedet for firkantede trin.
 int cover_at(vec2 xz) {
     vec2 jit = vec2(hash3(vec3(floor(xz / 0.004), 1.0)), hash3(vec3(floor(xz / 0.004), 2.0))) - 0.5;
-    ivec2 cc = clamp(ivec2(floor(xz / FINE + jit * 1.6)), ivec2(0), ivec2(FX - 1, FZ - 1));
+    ivec2 cc = clamp(ivec2(floor(xz / FINE + jit * (0.032 / FINE))), ivec2(0), ivec2(FX - 1, FZ - 1));
     return int(tu[NF + cc.y * FX + cc.x] & 255u);
 }
 
@@ -229,44 +238,87 @@ float shadow(vec3 p, vec3 l) {
     return lit;
 }
 
+// Et materiales overflade i punktet: farven, hvor meget sprækkerne mellem kornene skygger, og kornenes hældning
+// (til at lyse hvert korn som en lille kuppel). Tre lag af korn i hver sin størrelse ligger oven på hinanden.
+vec3 surface(int m, vec2 uvp, float foot, out float shade_all, out vec2 tilt) {
+    float sz = grain_size[m];
+    vec3 base = mix(col_a[m], col_b[m], 0.5) * 0.85;
+    shade_all = 1.0;
+    tilt = vec2(0.0);
+    for (int k = 0; k < 3; k++) {
+        float detail = 1.0 - smoothstep(0.30, 0.9, foot / sz);
+        if (detail > 0.01) {
+            vec2 tc;
+            vec3 g = grains(uvp / sz + float(k) * 7.3, tc);
+            vec3 grain = mix(col_a[m], col_b[m], g.y);
+            grain = mix(grain, col_dark[m], step(1.0 - dark_fraction[m], g.z) * 0.8);
+            float shade = 1.0 - 0.38 * smoothstep(0.28, 0.70, g.x);   // mørke sprækker mellem kornene
+            base = mix(base, grain, detail * (k == 0 ? 0.55 : 0.45));
+            shade_all *= mix(1.0, shade, detail);
+            // kuppel: normalen hælder væk fra kornets midte, mest ved kanten (store korn tæller mest)
+            tilt -= tc * detail * (k == 0 ? 1.0 : (k == 1 ? 0.7 : 0.4)) * smoothstep(0.0, 0.5, g.x + 0.05);
+        }
+        sz *= 0.45;
+    }
+    return base;
+}
+
 // Farven på jorden i punktet p (uden dis).
 vec3 shade_terrain(vec3 p, vec3 rd, float t) {
     float e = max(FINE, 0.0012 * t);
     vec3 n = normalize(vec3(hbil(p.xz - vec2(e, 0)) - hbil(p.xz + vec2(e, 0)), 2.0 * e, hbil(p.xz - vec2(0, e)) - hbil(p.xz + vec2(0, e))));
     int m = clamp(cover_at(p.xz), 0, 5);
-    float size = grain_size[m];
     vec3 an = abs(n);
-    vec2 uvp = (an.y >= an.x && an.y >= an.z) ? p.xz : (an.x >= an.z ? p.zy : p.xy);
+    bool top = an.y >= an.x && an.y >= an.z;
+    vec2 uvp = top ? p.xz : (an.x >= an.z ? p.zy : p.xy);
     float foot = t * pixel_angle / max(dot(n, -rd), 0.25);
-    vec3 mean = mix(col_a[m], col_b[m], 0.5) * 0.85;
-    // tre lag af korn i hver sin størrelse, lagt ovenpå hinanden: store korn, mellemstore og fint støv
-    vec3 base = mean;
-    float shade_all = 1.0;
-    float sz = size;
-    for (int k = 0; k < 3; k++) {
-        float detail = 1.0 - smoothstep(0.30, 0.9, foot / sz);
-        if (detail > 0.01) {
-            vec3 g = grains(uvp / sz + float(k) * 7.3);
-            vec3 grain = mix(col_a[m], col_b[m], g.y);
-            grain = mix(grain, col_dark[m], step(1.0 - dark_fraction[m], g.z) * 0.8);
-            float shade = 1.0 - 0.35 * smoothstep(0.30, 0.70, g.x);   // mørke sprækker mellem kornene
-            base = mix(base, grain, detail * (k == 0 ? 0.55 : 0.45));
-            shade_all *= mix(1.0, shade, detail);
-        }
-        sz *= 0.45;
+    float shade_all;
+    vec2 tilt;
+    vec3 base = surface(m, uvp, foot, shade_all, tilt);
+
+    // stejle sider er blottet klippe: græs og jord glider af, og stenen kommer frem (med sin egen kornstørrelse)
+    float rock_w = m == 0 ? 0.0 : smoothstep(0.82, 0.60, n.y) * smoothstep(0.2, 0.5, vnoise(p * 1.7) + 0.35 * (m == 5 ? 0.0 : 1.0));
+    if (rock_w > 0.01) {
+        float sh2;
+        vec2 tilt2;
+        vec3 rock = surface(0, uvp, foot, sh2, tilt2);
+        rock *= 0.85 + 0.3 * vnoise(p * vec3(3.0, 9.0, 3.0));      // lag og striber i klippen
+        base = mix(base, rock, rock_w);
+        shade_all = mix(shade_all, sh2, rock_w);
+        tilt = mix(tilt, tilt2, rock_w);
     }
-    // store, bløde pletter (7 og 30 cm), så fladen ikke ser ens ud overalt, og tørt græs i pletter
+
+    // store, bløde pletter i flere størrelser (7 cm til 10 m), så fladen ikke ser ens ud overalt
     float blotch = 0.88 + 0.24 * (0.6 * vnoise(p * 14.0) + 0.4 * vnoise(p * 3.3));
+    float macro = vnoise(p * 0.9) * 0.5 + vnoise(p * 0.11 + 3.0) * 0.5;
     if (m == 5) {
         base = mix(base, base * vec3(1.45, 1.18, 0.55), smoothstep(0.45, 0.8, vnoise(p * 0.15)) * 0.8);   // tørt græs i pletter
         base *= 0.8 + 0.5 * vnoise(p * vec3(1.3, 1.3, 1.3));                                              // lysere og mørkere tuer
+        base = mix(base, base * vec3(0.8, 1.15, 0.7), smoothstep(0.35, 0.7, macro) * 0.5);                // saftigt og blåligt grønt i lavninger
+        base = mix(base, col_a[1], 0.30);                                                                 // jorden skinner igennem mellem stråene
+    } else if (m == 1 || m == 4) {
+        base *= mix(0.78, 1.18, macro);                                                                   // fugtig og tør jord i pletter
+    } else if (m == 2) {
+        // sand: lave, bløde ribber (vinden og bølgerne former den)
+        float rip = sin(dot(p.xz, vec2(7.0, 4.0)) + 3.0 * vnoise(p * 2.0)) * 0.5 + 0.5;
+        base *= 0.93 + 0.12 * rip;
     }
     base *= shade_all * blotch;
     // vådt nær vandet: mørkere lige over havets højde
-    base *= mix(1.0, 0.62, 1.0 - smoothstep(0.0, 0.45, p.y - SEA));
+    float wet = 1.0 - smoothstep(0.0, 0.45, p.y - SEA);
+    base *= mix(1.0, 0.62, wet);
+
+    // kornenes hældning lyser hvert korn for sig (kun på flader der vender opad; græs har sine strå)
+    float bump = m == 5 ? 0.0 : (m == 0 || m == 3 ? 0.55 : 0.42);
+    vec3 nb = n;
+    if (top && bump > 0.0) nb = normalize(n + vec3(tilt.x, 0.0, tilt.y) * bump);
 
     vec3 L = normalize(sun);
     float lit = dot(n, L) > 0.0 ? shadow(p + n * 0.004, L) : 0.0;
+    // under kronerne: bladene lader lidt lys slippe igennem som skiftende pletter
+    float ts = texture(tree_shade, p.xz / SIZE).r;
+    float gaps = smoothstep(0.40, 0.62, vnoise(vec3(p.xz * 2.3, 5.0)) * 0.65 + vnoise(vec3(p.xz * 6.1, 9.0)) * 0.35);
+    lit *= 1.0 - ts * (0.86 - 0.5 * gaps);
     // mørkere i hulninger: er naboerne højere end punktet, er der mindre himmel at se
     float around = 0.0;
     for (int k = 0; k < 4; k++) {
@@ -274,9 +326,13 @@ vec3 shade_terrain(vec3 p, vec3 rd, float t) {
         around += hgt(p.xz + d * 0.04) + hgt(p.xz + d * 0.10);
     }
     float ao = 1.0 - clamp((around / 8.0 - p.y) * 7.0, 0.0, 0.5);
-    vec3 skylight = vec3(0.78, 0.88, 1.0) * 0.50 * ao * (0.6 + 0.4 * n.y);
-    vec3 sunlight = vec3(1.0, 0.94, 0.84) * 0.95 * max(dot(n, L), 0.0) * lit;
-    return base * (skylight + sunlight);
+    vec3 skylight = vec3(0.78, 0.88, 1.0) * 0.50 * ao * (0.6 + 0.4 * nb.y) * (1.0 - 0.38 * ts);
+    vec3 sunlight = vec3(1.0, 0.94, 0.84) * 0.95 * max(dot(nb, L), 0.0) * lit;
+    vec3 c = base * (skylight + sunlight);
+    // vådt og klippe skinner lidt i solen
+    float spec = pow(max(dot(reflect(-L, nb), -rd), 0.0), 36.0);
+    c += vec3(1.0, 0.95, 0.85) * spec * lit * (0.10 * wet + 0.05 * rock_w);
+    return c;
 }
 
 // Farven på vandet i punktet p på havets overflade.
@@ -452,6 +508,11 @@ pub struct WorldRender {
     /// Korn i verdenens koordinater (vanddråber og jord der falder ned i trillebøren).
     world_vao: u32,
     world_vbo: u32,
+    /// Skyggekortet fra træerne (en tekstur).
+    shade_tex: u32,
+    grass: Grass,
+    /// Hvor spilleren står og kigger hen (til græsset, der bøjer væk fra fødderne).
+    viewer: (Vec3, Vec3),
 }
 
 impl WorldRender {
@@ -480,6 +541,9 @@ impl WorldRender {
             load_vbo: 0,
             world_vao: 0,
             world_vbo: 0,
+            shade_tex: 0,
+            grass: Grass::new(gl, c)?,
+            viewer: (Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0)),
         };
         unsafe {
             (gl.glGenVertexArrays)(1, &mut r.empty_vao);
@@ -521,8 +585,31 @@ impl WorldRender {
             }
             (gl.glEnable)(DEPTH_TEST);
             (gl.glEnable)(PROGRAM_POINT_SIZE);
+            (gl.glEnable)(MULTISAMPLE);
         }
         Ok(r)
+    }
+
+    /// Giver landskabet skygger fra træerne: `data` er `size` x `size` gråtoner (0..255), der dækker hele verdenen.
+    pub fn set_tree_shade(&mut self, data: &[u8], size: usize) {
+        let gl = &self.gl;
+        unsafe {
+            if self.shade_tex == 0 {
+                (gl.glGenTextures)(1, &mut self.shade_tex);
+            }
+            (gl.glActiveTexture)(TEXTURE0);
+            (gl.glBindTexture)(TEXTURE_2D, self.shade_tex);
+            (gl.glTexImage2D)(TEXTURE_2D, 0, RED as i32, size as i32, size as i32, 0, RED, UNSIGNED_BYTE, data.as_ptr() as *const c_void);
+            (gl.glTexParameteri)(TEXTURE_2D, TEXTURE_MIN_FILTER, LINEAR as i32);
+            (gl.glTexParameteri)(TEXTURE_2D, TEXTURE_MAG_FILTER, LINEAR as i32);
+            (gl.glTexParameteri)(TEXTURE_2D, TEXTURE_WRAP_S, CLAMP_TO_EDGE as i32);
+            (gl.glTexParameteri)(TEXTURE_2D, TEXTURE_WRAP_T, CLAMP_TO_EDGE as i32);
+        }
+    }
+
+    /// Spillerens fødder og blikretning (græsset bøjer væk fra fødderne og tegnes kun foran kameraet).
+    pub fn set_viewer(&mut self, feet: Vec3, dir: Vec3) {
+        self.viewer = (feet, dir);
     }
 
     fn uniform(&self, prog: u32, name: &str) -> i32 {
@@ -599,8 +686,14 @@ impl WorldRender {
             (gl.glUniform1f)(self.uniform(t, "time"), time);
             (gl.glUniform1f)(self.uniform(t, "pixel_angle"), 2.0 / (proj.0[5] * height as f32));
             self.look_uniforms(t, true);
+            (gl.glActiveTexture)(TEXTURE0);
+            (gl.glBindTexture)(TEXTURE_2D, self.shade_tex);
+            (gl.glUniform1i)(self.uniform(t, "tree_shade"), 0);
             (gl.glBindVertexArray)(self.empty_vao);
             (gl.glDrawArrays)(TRIANGLES, 0, 3);
+
+            // græsset (rigtige strå oven på det underlag, der er græs)
+            self.grass.draw(self.terrain_buffer, view, proj, eye, self.viewer.1, self.viewer.0, sun, time);
 
             // de løse korn
             self.grain_uniforms(view, proj, light, scale, (RADIUS_MIN * 1.04, RADIUS_MAX * 1.04), false);
@@ -653,6 +746,8 @@ impl WorldRender {
             (gl.glDeleteVertexArrays)(1, &self.grain_vao);
             (gl.glDeleteVertexArrays)(1, &self.load_vao);
             (gl.glDeleteBuffers)(1, &self.load_vbo);
+            self.grass.delete();
+            (gl.glDeleteTextures)(1, &self.shade_tex);
             (gl.glDeleteVertexArrays)(1, &self.world_vao);
             (gl.glDeleteBuffers)(1, &self.world_vbo);
             self.shovel.delete();

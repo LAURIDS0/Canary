@@ -1,10 +1,10 @@
 //! VERDENENS JORD PÅ GRAFIKKORTET: simulationen bag den verden man går rundt i. Jorden består af
 //! sten, jord, sand, grus og ler, og man kan grave i den og bygge med den. Verdenen er en ø på
-//! 100 x 100 meter med strand, bakker, søer og floder (vandet tegnes af `world/render.rs`).
+//! 160 x 160 meter med strand, bakker, søer og floder (vandet tegnes af `world/render.rs`).
 //!
 //! Der er to slags jord, og det er det, der gør små korn og en stor verden mulige:
 //!
-//! * **Underlaget** er et fint højdekort (en søjle for hver 2 cm af verdenen: 5000 x 5000 søjler).
+//! * **Underlaget** er et fint højdekort (en søjle for hver 2,5 cm af verdenen: 6400 x 6400 søjler).
 //!   Det tegnes som en glat overflade med finkornet struktur, så det ser ud som rigtig jord. Højden
 //!   gemmes som et helt tal (mikrometer), så regnskabet går præcist op: intet bliver til noget
 //!   eller forsvinder, når der graves og bygges. Verdenen laves af grafikkortet ved start
@@ -35,16 +35,16 @@ pub const RADIUS_MIN: f32 = 0.0007;
 pub const RADIUS_MAX: f32 = 0.0024;
 const D: f32 = 2.0 * RADIUS_MAX;
 /// Verdenens udstrækning i x og z (meter), og havets højde (meter). Jorden ligger mellem 2 og 25 m.
-pub const TERRAIN_SIZE: f32 = 100.0;
+pub const TERRAIN_SIZE: f32 = 160.0;
 pub const SEA: f32 = 8.0;
 /// Underlagets søjler (meter) og antal.
-pub const FINE_CELL: f32 = 0.02;
-pub const FX: usize = (TERRAIN_SIZE / FINE_CELL) as usize;
+pub const FINE_CELL: f32 = 0.025;
+pub const FX: usize = (TERRAIN_SIZE / FINE_CELL + 0.5) as usize;
 pub const FZ: usize = FX;
 pub const FINE_COUNT: usize = FX * FZ;
 /// Højdekort til spilleren: et udsnit på LOCAL x LOCAL celler af HEIGHT_CELL (gennemsnit af 2 x 2
 /// søjler) omkring spilleren, som hentes tilbage hvert billede.
-pub const HEIGHT_CELL: f32 = 0.04;
+pub const HEIGHT_CELL: f32 = 2.0 * FINE_CELL;
 pub const LOCAL: usize = 160;
 /// Antal materialer der kan graves og hældes (sten, jord, sand, grus, ler). Overfladen kan også
 /// være græs (nummer 5), som kun er et udseende på jord og forsvinder, når man graver.
@@ -136,9 +136,20 @@ float fbm(vec2 p) {
     return s / 0.984;
 }
 
+// Et rigtigt kort (fra `tools/prepare_island.py`): højder i meter på et net af MAPN x MAPN punkter over hele verdenen, med glat
+// imellem. Uden for kortet er det dybt hav.
+float map_height(vec2 xz) {
+    vec2 f = clamp(xz / SIZE, 0.0, 1.0) * float(MAPN - 1);
+    ivec2 i0 = min(ivec2(floor(f)), ivec2(MAPN - 2));
+    vec2 t = f - vec2(i0);
+    float a = mix(map_h[i0.y * MAPN + i0.x], map_h[i0.y * MAPN + i0.x + 1], t.x);
+    float b = mix(map_h[(i0.y + 1) * MAPN + i0.x], map_h[(i0.y + 1) * MAPN + i0.x + 1], t.x);
+    return mix(a, b, t.y);
+}
+
 // Højden af den oprindelige overflade i (x, z): en ø med strand, bakker, og flod og søer på
 // lavlandet. Havet står i SEA.
-float base_height(vec2 xz) {
+float procedural_height(vec2 xz) {
     vec2 q = (xz - 0.5 * SIZE) / (0.5 * SIZE);
     vec2 wob = vec2(fbm(xz * 0.015 + 1.3), fbm(xz * 0.015 + 7.9)) - 0.5;
     float land = smoothstep(0.98, 0.50, length(q + wob * 0.45));    // 1 midt på øen, 0 ved kysten
@@ -156,6 +167,15 @@ float base_height(vec2 xz) {
     float lake = smoothstep(0.62, 0.70, fbm(xz * 0.045 + 90.0));
     float carve = max(river * 0.8, lake) * low * smoothstep(8.0, 18.0, length(xz - 0.5 * SIZE));
     return mix(h, SEA - 0.9 - 1.6 * lake, carve);
+}
+
+float base_height(vec2 xz) {
+    if (HAS_MAP) {
+        float h = map_height(xz);
+        // lidt fint relief oven på kortet (kortets punkter ligger langt fra hinanden i forhold til jordens korn)
+        return h + (h > SEA + 0.3 ? (fbm(xz * 0.35) - 0.5) * 0.12 + (fbm(xz * 1.9) - 0.5) * 0.02 : 0.0);
+    }
+    return procedural_height(xz);
 }
 
 // Lagene under overfladen i (x, z), når overfladen ligger i højden h: (øverste lag, næste lag).
@@ -198,6 +218,9 @@ layout(std430, binding = 11) buffer Render    { float render_data[]; };
 layout(std430, binding = 12) buffer Terr      { uint tu[]; };
 // midlertidige højder til sammenskridning
 layout(std430, binding = 13) buffer Slide     { uint slide[]; };
+layout(std430, binding = 14) buffer MapBuf    { float map_h[]; };       // et rigtigt kort, hvis der er et (ellers 16 nuller)
+const bool HAS_MAP = @HASMAP@;
+const int MAPN = @MAPN@;
 
 uniform int stage;
 uniform int n;
@@ -749,8 +772,8 @@ fn floats(v: &[f32]) -> String {
 }
 
 /// Shaderens kildetekst med tallene indsat.
-fn source() -> String {
-    let mut s = SHADER.replace("@TERRAIN@", TERRAIN);
+fn source(map_n: usize) -> String {
+    let mut s = SHADER.replace("@TERRAIN@", TERRAIN).replace("@HASMAP@", if map_n > 0 { "true" } else { "false" }).replace("@MAPN@", &map_n.max(2).to_string());
     for (name, v) in [
         ("@RMIN@", RADIUS_MIN), ("@RMAX@", RADIUS_MAX), ("@COHR@", COHESION_RANGE), ("@CELL@", D * CELL_FACTOR), ("@DT@", DT),
         ("@RELAX@", RELAX), ("@SLEEP@", SLEEP_SPEED), ("@DAMP@", DAMPING), ("@CDAMP@", CONTACT_DAMPING), ("@CMAX@", CONTACT_MAX_SPEED),
@@ -765,6 +788,36 @@ fn source() -> String {
         s = s.replace(name, &v.to_string());
     }
     s.replace("@MUS@", &floats(&FRICTION_STATIC)).replace("@MUK@", &floats(&FRICTION_KINETIC)).replace("@COH@", &floats(&COHESION))
+}
+
+// ------------------------------------------------------------------------ rigtige kort --
+/// Læser et rigtigt kort, hvis der er et: filen `island.cmap` ved siden af programmet (eller i den mappe man starter fra, eller den
+/// som miljøvariablen `CANARY_MAP` peger på). Den laves af `tools/prepare_island.py` ud fra en højdemodel. Filen er "CMAP", antal
+/// punkter pr. side (u32), 8 bytes reserveret, og så n x n højder (f32, meter; havet står i `SEA`), række for række fra z = 0.
+fn load_map() -> Option<(usize, Vec<f32>)> {
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(p) = std::env::var("CANARY_MAP") {
+        paths.push(p.into());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.join("island.cmap"));
+        }
+    }
+    paths.push("island.cmap".into());
+    for p in paths {
+        let Ok(bytes) = std::fs::read(&p) else { continue };
+        if bytes.len() < 16 || &bytes[0..4] != b"CMAP" {
+            continue;
+        }
+        let n = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        if n < 4 || bytes.len() < 16 + n * n * 4 {
+            continue;
+        }
+        let heights = (0..n * n).map(|i| f32::from_le_bytes([bytes[16 + 4 * i], bytes[17 + 4 * i], bytes[18 + 4 * i], bytes[19 + 4 * i]])).collect();
+        return Some((n, heights));
+    }
+    None
 }
 
 // ------------------------------------------------------------------------ verdenen --
@@ -826,7 +879,7 @@ pub struct GpuWorld {
     gl: Gl,
     c: Gl43,
     program: u32,
-    buffers: [u32; 14],
+    buffers: [u32; 15],
     cells: usize,
     dims: (i32, i32, i32),
     frame: u32,
@@ -844,7 +897,8 @@ fn first_cell(centre: f32, size: usize) -> i32 {
 impl GpuWorld {
     /// Opretter simulationen: laver verdenen på grafikkortet og en tom pulje af løse korn.
     pub fn new(gl: Gl, c: Gl43) -> Result<GpuWorld, String> {
-        let program = compile_compute(&gl, &source())?;
+        let map = load_map();
+        let program = compile_compute(&gl, &source(map.as_ref().map(|m| m.0).unwrap_or(0)))?;
         let cell = D * CELL_FACTOR;
         let dims = ((WINDOW.x / cell).ceil() as i32 + 1, (WINDOW.y / cell).ceil() as i32 + 1, (WINDOW.z / cell).ceil() as i32 + 1);
         let cells = (dims.0 * dims.1 * dims.2) as usize;
@@ -852,7 +906,7 @@ impl GpuWorld {
             gl,
             c,
             program,
-            buffers: [0; 14],
+            buffers: [0; 15],
             cells,
             dims,
             frame: 0,
@@ -864,10 +918,10 @@ impl GpuWorld {
         let v4 = POOL * 16;
         let sizes = [
             v4, v4, v4, v4, v4, v4, (cells + 2) * 4, POOL * 4, POOL * 4, v4.max(cells.div_ceil(4096) * 16), (COUNTERS + LOCAL * LOCAL) * 4, POOL * 24,
-            FINE_COUNT * 2 * 4, SLIDE_WINDOW * SLIDE_WINDOW * 4,
+            FINE_COUNT * 2 * 4, SLIDE_WINDOW * SLIDE_WINDOW * 4, map.as_ref().map(|m| m.1.len() * 4).unwrap_or(64),
         ];
         unsafe {
-            (gl.glGenBuffers)(14, w.buffers.as_mut_ptr());
+            (gl.glGenBuffers)(15, w.buffers.as_mut_ptr());
             for (&buf, &bytes) in w.buffers.iter().zip(&sizes) {
                 (gl.glBindBuffer)(SHADER_STORAGE_BUFFER, buf);
                 (gl.glBufferData)(SHADER_STORAGE_BUFFER, bytes as isize, std::ptr::null(), DYNAMIC_DRAW);
@@ -876,6 +930,9 @@ impl GpuWorld {
                 (gl.glBindBuffer)(SHADER_STORAGE_BUFFER, buf);
                 (gl.glBufferSubData)(SHADER_STORAGE_BUFFER, 0, bytes as isize, data);
             };
+            if let Some((_, heights)) = &map {
+                upload(w.buffers[14], heights.as_ptr() as *const c_void, heights.len() * 4);
+            }
             // alle løse korn er ledige fra start (x > 500), uden fart
             let mut pos = vec![0.0f32; POOL * 4];
             for g in pos.chunks_mut(4) {
@@ -1091,7 +1148,7 @@ impl GpuWorld {
     /// Frigiver alt på grafikkortet. Kaldes, mens konteksten stadig er aktiv.
     pub fn delete(&self) {
         unsafe {
-            (self.gl.glDeleteBuffers)(14, self.buffers.as_ptr());
+            (self.gl.glDeleteBuffers)(15, self.buffers.as_ptr());
             (self.gl.glDeleteProgram)(self.program);
         }
     }

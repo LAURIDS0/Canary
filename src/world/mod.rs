@@ -1,6 +1,6 @@
 //! VERDENEN: stedet man går rundt i og arbejder med sten, jord, sand, grus og ler. Jorden er et
-//! fint underlag (en søjle pr. centimeter) plus løse korn på 2-5 mm, der simuleres på grafikkortet.
-//! Verdenen er en ø på 100 x 100 meter med strand, bakker, søer, floder og hav. Man arbejder med en skovl: det man graver op, ligger på skovlen, og det man hælder ud, kommer
+//! fint underlag (en søjle pr. 2,5 centimeter) plus løse korn på 2-5 mm, der simuleres på grafikkortet.
+//! Verdenen er en ø på 160 x 160 meter med strand, bakker, søer, floder og hav. Man arbejder med en skovl: det man graver op, ligger på skovlen, og det man hælder ud, kommer
 //! fra skovlen. Der går intet tabt og kommer intet af ingenting (regnskabet føres i rumfang).
 //!
 //! # Filer
@@ -10,6 +10,10 @@
 //! ├── terrain.rs   hvordan verdenen ser ud ved start, og højdekortet man går på og sigter efter
 //! ├── player.rs    første person: gå, hop, kig rundt
 //! ├── shovel.rs    skovlen (modellen i `shovel.obj`), dens bevægelser og jorden på bladet
+//! ├── barrow.rs    trillebøren (modellen i `barrow.bin`): vægt, hjulspor, jord og vand i bæret, vælt
+//! ├── arms.rs      armene og handskerne på trillebørens håndtag
+//! ├── grass.rs     græs: over hundrede tusind strå, tegnet af grafikkortet
+//! ├── heap.rs      jord og vand i trillebøren: dynge, enkelte korn, vandspejl
 //! ├── trees.rs     træerne (modellen i `tree.bin`, bagt af `tools/bake_tree.py`): LOD, instancing, placering
 //! └── render.rs    himmel, underlag med skygger, løse korn, sigtemærke og skovlen
 //! ```
@@ -19,11 +23,16 @@
 //! * **W A S D** går, **Shift** løber, **Mellemrum** hopper, musen kigger rundt
 //! * **Venstre museknap** graver en skovlfuld (hold den nede for flere, til skovlen er fuld)
 //! * **Højre museknap** hælder skovlens jord ud, hvor man sigter (hold den nede, til den er tom)
+//! * **E** tager fat i trillebøren (når man står ved den) og slipper den igen. Med trillebøren: **W S** triller, **A D**
+//!   drejer, og højre museknap løfter håndtagene, så den vælter ud. Hæld skovlens jord ned i bæret ved at sigte på det.
 //! * **Esc** lukker
 //!
 //! Vinduets titel viser, hvad der er på skovlen.
 
+mod arms;
 mod barrow;
+mod grass;
+mod heap;
 mod player;
 mod render;
 mod shovel;
@@ -109,6 +118,9 @@ pub struct World {
     /// Hvor snavset bladet er (0..1) og jordens farve: jord sidder fast og forsvinder kun langsomt.
     dirt: f32,
     dirt_color: [f32; 3],
+    /// Hvor lang tid simulationen brugte sidste billede (millisekunder, glattet). Er den for langsom, falder færre løse korn:
+    /// resten af det der hældes ud hæver underlaget direkte (se `shed`).
+    sim_ms: f32,
     /// Hvor spilleren stod sidst (til at måle gangfarten), og tid.
     last_pos: Vec3,
     time: f32,
@@ -117,24 +129,42 @@ pub struct World {
     fps_frames: u32,
 }
 
+/// Finder et sted at starte: tørt land (græs eller jord) uden for stejle sider og ikke ved kysten, så tæt på øens midte som muligt. Med et
+/// rigtigt kort kan midten være hav eller en bjergtop.
+fn find_start(sim: &GpuWorld) -> (f32, f32) {
+    let mid = TERRAIN_SIZE * 0.5;
+    let mut cands: Vec<(f32, f32)> = Vec::new();
+    let mut z = 2.0;
+    while z < TERRAIN_SIZE - 2.0 {
+        let mut x = 2.0;
+        while x < TERRAIN_SIZE - 2.0 {
+            cands.push((x, z));
+            x += 4.0;
+        }
+        z += 4.0;
+    }
+    cands.sort_by(|a, b| ((a.0 - mid).powi(2) + (a.1 - mid).powi(2)).total_cmp(&((b.0 - mid).powi(2) + (b.1 - mid).powi(2))));
+    cands.truncate(900);
+    let ground = sim.ground_at(&cands);
+    for (c, &(h, slope, cover)) in cands.iter().zip(&ground) {
+        let above = h - SEA;
+        if (cover == 5 || cover == 1) && above > 1.8 && above < 12.0 && slope < 0.3 {
+            return *c;
+        }
+    }
+    (mid, mid)
+}
+
 impl World {
     /// Starter verdenen i vinduet, som `dc` (tegnekontekst) hører til. Kræver OpenGL 4.3.
     pub fn new(dc: isize) -> Result<World, String> {
-        let ctx = GlContext::create(dc)?;
+        let ctx = GlContext::create_with(dc, true)?;
         let c = ctx.gl43.ok_or_else(|| "Verdenen kræver et grafikkort med OpenGL 4.3 (compute shadere).".to_string())?;
         let mut sim = GpuWorld::new(ctx.gl, c)?;
-        let render = WorldRender::new(ctx.gl, c, sim.render_buffer(), sim.terrain_buffer())?;
+        let mut render = WorldRender::new(ctx.gl, c, sim.render_buffer(), sim.terrain_buffer())?;
         // spilleren starter midt på øen. Et par skridt, så højdekortet omkring stedet findes
-        // TEST-KROG-START
-        let test_at = std::env::var("CANARY_TEST_AT").ok().and_then(|v| {
-            let p: Vec<f32> = v.split(',').filter_map(|t| t.parse().ok()).collect();
-            if p.len() == 2 { Some((p[0], p[1])) } else { None }
-        });
-        // TEST-KROG-SLUT
-        let centre = match test_at {
-            Some((x, z)) => Vec3::new(x, SEA + 4.0, z),
-            None => Vec3::new(TERRAIN_SIZE * 0.5, SEA + 4.0, TERRAIN_SIZE * 0.5),
-        };
+        let (sx, sz) = find_start(&sim);
+        let centre = Vec3::new(sx, SEA + 4.0, sz);
         for _ in 0..3 {
             sim.step(centre, centre, None, None);
         }
@@ -142,56 +172,23 @@ impl World {
         ground.update(sim.heights());
         let start = ground.sample(centre.x, centre.z);
         let trees = Trees::new(ctx.gl, &sim, (centre.x, centre.z))?;
-        let trunks = trees.trunks().collect();
+        let trunks: Vec<(f32, f32, f32)> = trees.trunks().collect();
+        render.set_tree_shade(&trees.shade_map(render::sun()), trees::SHADE_SIZE);
         // trillebøren står lidt fra startstedet, så man ser den fra siden
-        let mut yaw = 0.6f32 + std::f32::consts::FRAC_PI_2;
-        let (mut bx, mut bz) = (centre.x + 0.6f32.sin() * 3.0, centre.z - 0.6f32.cos() * 3.0);
-        // TEST-KROG-START
-        if test_at.is_some() {
-            (bx, bz, yaw) = (centre.x + 2.6, centre.z, std::f32::consts::FRAC_PI_2);
-        }
-        // TEST-KROG-SLUT
+        let yaw = 0.6f32 + std::f32::consts::FRAC_PI_2;
+        let (bx, bz) = (centre.x + 0.6f32.sin() * 3.0, centre.z - 0.6f32.cos() * 3.0);
         // højdekortet skal ligge omkring trillebøren, mens den sættes på jorden (og så tilbage om spilleren)
         for _ in 0..3 {
             sim.step(Vec3::new(bx, centre.y, bz), centre, None, None);
         }
         let mut near = HeightField::new();
         near.update(sim.heights());
-        let mut barrow = Barrow::new(ctx.gl, &near, bx, bz, yaw)?;
-        // TEST-KROG-START
-        if std::env::var("CANARY_TEST_SCAN").is_ok() {
-            let mut pts = Vec::new();
-            for k in 0..16 {
-                let a = k as f32 * std::f32::consts::TAU / 16.0;
-                for d in (4..60).step_by(2) {
-                    pts.push((50.0 + a.sin() * d as f32, 50.0 - a.cos() * d as f32));
-                }
-            }
-            let g = sim.ground_at(&pts);
-            let mut out = String::new();
-            for (p, g) in pts.iter().zip(&g) {
-                out += &format!("{:.1} {:.1} {:.2} {:.2} {}
-", p.0, p.1, g.0, g.1, g.2);
-            }
-            let _ = std::fs::write("C:/Users/laur7/AppData/Local/Temp/claude/6b1641eca2468dc5/a85bf49b-f54f-4185-9f5f-3e178364c025/scratchpad/scan.txt", out);
-        }
-        if let Ok(v) = std::env::var("CANARY_TEST_SOIL") {
-            barrow.soil[1] = v.parse::<f64>().unwrap_or(0.0) * 1e6;
-        }
-        if let Ok(v) = std::env::var("CANARY_TEST_WATER") {
-            barrow.water = v.parse::<f64>().unwrap_or(0.0) * 1e6;
-        }
-        // TEST-KROG-SLUT
+        let barrow = Barrow::new(ctx.gl, &near, bx, bz, yaw)?;
         for _ in 0..3 {
             sim.step(centre, centre, None, None);
         }
         ground.update(sim.heights());
-        let mut player = Player::new(centre.x, start + 1.0, centre.z);
-        // TEST-KROG-START
-        if test_at.is_some() {
-            player.yaw = std::f32::consts::FRAC_PI_2;
-        }
-        // TEST-KROG-SLUT
+        let player = Player::new(centre.x, start + 1.0, centre.z);
         Ok(World {
             render,
             sim,
@@ -214,6 +211,7 @@ impl World {
             anim: Animator::new(),
             dirt: 0.0,
             dirt_color: [0.2, 0.13, 0.08],
+            sim_ms: 0.0,
             last_pos: Vec3::new(centre.x, start + 1.0, centre.z),
             time: 0.0,
             fps_since: Instant::now(),
@@ -254,6 +252,8 @@ impl World {
         }
         let cart = self.barrow.is_cart();
         let barrow_mass = self.barrow.mass();
+        // hvor tungt det føles at gå: en fyldt trillebør, eller løb
+        self.player.effort = if cart { ((barrow_mass - barrow::EMPTY_MASS) / 100.0).clamp(0.0, 1.5) } else if input.sprint { 0.5 } else { 0.0 };
 
         // 1) spilleren. Med trillebør går man i kroppens retning, A og D drejer, og vægten gør den tung at sætte
         // i gang og dreje
@@ -304,8 +304,13 @@ impl World {
                 }
             }
         }
-        let (eye, dir) = (self.player.eye(), self.player.dir());
-        let view = Mat4::look_at(eye, eye + dir, Vec3::new(0.0, 1.0, 0.0));
+        // kameraet følger skridtene: hovedet løftes og sænkes, svajer til siden, og billedet rokker lidt
+        let gait = self.player.gait();
+        let dir = self.player.dir_nodded(gait.nod);
+        let right = dir.cross(Vec3::new(0.0, 1.0, 0.0)).normalized();
+        let eye = self.player.eye() + right * gait.head.0 + Vec3::new(0.0, gait.head.1, 0.0);
+        let up = Vec3::new(0.0, gait.roll.cos(), 0.0) + right * gait.roll.sin();
+        let view = Mat4::look_at(eye, eye + dir, up);
         // sigtet: jorden, eller bæret på trillebøren (hvis det er nærmere), så skovlen kan hælde ned i den
         let ground_hit = self.ground.raycast(eye, dir, REACH);
         let tray_hit = if cart { None } else { self.barrow.tray_hit(eye, dir, REACH) };
@@ -333,6 +338,9 @@ impl World {
             }
             self.scoop_t = if next >= 1.0 { None } else { Some(next) };
         }
+
+        // er simulationen ved at blive for tung (mange løse korn ude i verden), falder færre nye korn
+        let shed = 1.0 - ((self.sim_ms - 12.0) / 14.0).clamp(0.0, 0.95) as f64;
 
         // 3) hæld ud: skovlen vippes, og når den er vippet, hældes der jord ud fra lasten
         let want_pour = input.place && !cart && total > 5e3 && aim.is_some() && self.scoop_t.is_none();
@@ -370,13 +378,14 @@ impl World {
             let m = (0..MATERIAL_COUNT).max_by(|&a, &b| self.load[a].total_cmp(&self.load[b])).unwrap_or(0);
             let volume = (POUR_RATE * dt.min(0.05) as f64 * flow as f64).min(self.load[m]);
             // en del falder som løse korn; resten hæver underlaget som en kuppel (rumfang = pi/2 * r^2 * h)
-            let dome = volume * (1.0 - POUR_GRAINS) * 1e-9;
+            let grains_part = POUR_GRAINS * shed;
+            let dome = volume * (1.0 - grains_part) * 1e-9;
             let r = RAISE_RADIUS as f64;
             pour = Some(Pour {
                 point,
                 material: m as u32,
                 raise: (2.0 * dome / (std::f64::consts::PI * r * r)) as f32,
-                grains: (volume * POUR_GRAINS / GRAIN_BULK).round() as u32,
+                grains: (volume * grains_part / GRAIN_BULK).round() as u32,
                 from: eye + inv.transform_dir(tip),
                 velocity: inv.transform_dir(down) * (0.25 + 1.0 * tilt),
                 right: inv.transform_dir(across),
@@ -388,13 +397,13 @@ impl World {
 
         // 3b) trillebøren: placering, hjulspor efter dens vægt, vand der løber ind, og jord der vælter ud
         let body = self.player.body_yaw.unwrap_or(self.barrow.heading());
-        let out = self.barrow.step(dt, self.player.pos, body, &self.ground, cart && input.place, if cart { input.strafe } else { 0.0 });
+        let out = self.barrow.step(dt, self.player.pos, body, &self.ground, cart && input.place, if cart { input.strafe } else { 0.0 }, gait);
         self.sim.queue_ruts(&out.ruts);
         let mut focus = aim.unwrap_or(self.player.pos);
         let mut barrow_dump = None;
         if let Some(d) = out.dump {
             // en del falder som løse korn (en strøm fra forkanten), resten hæver underlaget som en bred kuppel
-            let grains_part = 0.4;
+            let grains_part = 0.25 * shed;
             let r = 0.28f64;
             let dome = d.volume * (1.0 - grains_part) * 1e-9;
             pour = Some(Pour {
@@ -412,10 +421,13 @@ impl World {
             barrow_dump = Some(d.material);
         }
         self.world_sprites.extend_from_slice(&self.barrow.stream);
+        self.barrow.heap_sprites(self.time, &mut self.world_sprites);
 
         // 4) flyt verdenen. Der simuleres kun tæt på sigtet (eller spilleren, hvis der ikke sigtes)
+        let sim_start = Instant::now();
         self.sim.step(focus, self.player.pos, dig, pour);
         self.ground.update(self.sim.heights());
+        self.sim_ms += (sim_start.elapsed().as_secs_f32() * 1000.0 - self.sim_ms) * 0.2;
 
         // 5) regnskabet: det der er gravet op (minus det der kastes op som løse korn, som lægger sig
         // igen) lægges på skovlen; det der er hældt ud tages af skovlen
@@ -476,6 +488,7 @@ impl World {
         self.render.shovel().load_sprites(&model, &self.load, self.anim.fill(), slide, &mut self.sprites);
         let held = Held { model, sprites: &self.sprites, up: motion.up, dirt: self.dirt, dirt_color: self.dirt_color };
         let shovel = if cart { None } else { Some(&held) };
+        self.render.set_viewer(self.player.pos, dir);
         self.render.draw(width, height, eye, self.time, &view, &proj, self.sim.len(), &mut self.trees, &self.barrow, &self.world_sprites, shovel);
         self.ctx.swap();
 

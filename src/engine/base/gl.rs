@@ -21,6 +21,13 @@ unsafe extern "system" {
     fn SetPixelFormat(dc: isize, format: i32, pfd: *const PixelFormatDescriptor) -> i32;
     fn SwapBuffers(dc: isize) -> i32;
 }
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn CreateWindowExA(ex: u32, class: *const u8, title: *const u8, style: u32, x: i32, y: i32, w: i32, h: i32, parent: isize, menu: isize, inst: isize, param: *const c_void) -> isize;
+    fn DestroyWindow(hwnd: isize) -> i32;
+    fn GetDC(hwnd: isize) -> isize;
+    fn ReleaseDC(hwnd: isize, dc: isize) -> i32;
+}
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleA(name: *const u8) -> isize;
@@ -55,6 +62,8 @@ pub const COLOR_BUFFER_BIT: u32 = 0x4000;
 pub const DEPTH_BUFFER_BIT: u32 = 0x0100;
 pub const DEPTH_TEST: u32 = 0x0B71;
 pub const PROGRAM_POINT_SIZE: u32 = 0x8642;
+pub const MULTISAMPLE: u32 = 0x809D;
+pub const SAMPLE_ALPHA_TO_COVERAGE: u32 = 0x809E;
 pub const BLEND: u32 = 0x0BE2;
 pub const SCISSOR_TEST: u32 = 0x0C11;
 pub const POINTS: u32 = 0x0000;
@@ -163,7 +172,9 @@ gl_functions! { Gl {
     glDeleteFramebuffers(i32, *const u32);
     glUniform1i(i32, i32);
     glUniform2f(i32, f32, f32);
+    glUniform2i(i32, i32, i32);
     glDrawArrays(u32, i32, i32);
+    glDrawArraysInstanced(u32, i32, i32, i32);
     glCreateShader(u32) -> u32;
     glShaderSource(u32, i32, *const *const u8, *const i32);
     glCompileShader(u32);
@@ -218,6 +229,54 @@ unsafe fn get_proc(name: &[u8]) -> *const c_void {
 }
 
 // ----------------------------------------------------------------- konteksten --
+/// Finder et pixelformat med 4 x kantudjævning (MSAA). Det kan kun slås op med en kontekst, og et vindue kan kun få sit
+/// pixelformat én gang, så det sker i et skjult hjælpevindue. Giver `None`, hvis driveren ikke kan det (så bruges
+/// et almindeligt format).
+fn msaa_format(pfd: &PixelFormatDescriptor) -> Option<i32> {
+    unsafe {
+        let hwnd = CreateWindowExA(0, b"STATIC ".as_ptr(), b" ".as_ptr(), 0, 0, 0, 1, 1, 0, 0, 0, std::ptr::null());
+        if hwnd == 0 {
+            return None;
+        }
+        let dc = GetDC(hwnd);
+        let mut found = None;
+        let basic = ChoosePixelFormat(dc, pfd);
+        if basic != 0 && SetPixelFormat(dc, basic, pfd) != 0 {
+            let rc = wglCreateContext(dc);
+            if rc != 0 && wglMakeCurrent(dc, rc) != 0 {
+                let f = wglGetProcAddress(b"wglChoosePixelFormatARB ".as_ptr());
+                if !matches!(f as isize, 0 | 1 | 2 | 3 | -1) {
+                    let choose: unsafe extern "system" fn(isize, *const i32, *const f32, u32, *mut i32, *mut u32) -> i32 = std::mem::transmute(f);
+                    for samples in [8, 4] {
+                        let attribs = [
+                            0x2001, 1, // WGL_DRAW_TO_WINDOW_ARB
+                            0x2010, 1, // WGL_SUPPORT_OPENGL_ARB
+                            0x2011, 1, // WGL_DOUBLE_BUFFER_ARB
+                            0x2013, 0x202B, // WGL_PIXEL_TYPE_ARB = RGBA
+                            0x2014, 32, // WGL_COLOR_BITS_ARB
+                            0x2022, 24, // WGL_DEPTH_BITS_ARB
+                            0x2023, 8, // WGL_STENCIL_BITS_ARB
+                            0x2041, 1, // WGL_SAMPLE_BUFFERS_ARB
+                            0x2042, samples, // WGL_SAMPLES_ARB
+                            0,
+                        ];
+                        let (mut format, mut count) = (0i32, 0u32);
+                        if choose(dc, attribs.as_ptr(), std::ptr::null(), 1, &mut format, &mut count) != 0 && count > 0 && format > 0 {
+                            found = Some(format);
+                            break;
+                        }
+                    }
+                }
+                wglMakeCurrent(0, 0);
+                wglDeleteContext(rc);
+            }
+        }
+        ReleaseDC(hwnd, dc);
+        DestroyWindow(hwnd);
+        found
+    }
+}
+
 /// En aktiv OpenGL 3.3-kontekst knyttet til vinduets tegnekontekst (DC).
 pub struct GlContext {
     dc: isize,
@@ -230,6 +289,11 @@ pub struct GlContext {
 impl GlContext {
     /// Opretter konteksten i det vindue, som `dc` hører til. Kan kun gøres én gang pr. vindue.
     pub fn create(dc: isize) -> Result<GlContext, String> {
+        GlContext::create_with(dc, false)
+    }
+
+    /// Som `create`, men `msaa` beder om et vindue med 4 x kantudjævning (hvis driveren kan det).
+    pub fn create_with(dc: isize, msaa: bool) -> Result<GlContext, String> {
         unsafe {
             // 1) vælg et pixelformat: 32 bit farve, 24 bit dybde, dobbeltbuffer
             let pfd = PixelFormatDescriptor {
@@ -252,7 +316,10 @@ impl GlContext {
                 visible_mask: 0,
                 damage_mask: 0,
             };
-            let format = ChoosePixelFormat(dc, &pfd);
+            let format = match if msaa { msaa_format(&pfd) } else { None } {
+                Some(f) => f,
+                None => ChoosePixelFormat(dc, &pfd),
+            };
             if format == 0 || SetPixelFormat(dc, format, &pfd) == 0 {
                 return Err("Kunne ikke vælge et OpenGL-pixelformat til vinduet.".into());
             }
